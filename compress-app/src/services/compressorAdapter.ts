@@ -1,104 +1,263 @@
-import { CompressionJob, CompressionPreset, SupportedFormat } from '../types/compression';
+import type { CompressionJob, CompressionPreset, SupportedFormat } from '../types/compression';
 
-export function detectFormat(fileName: string): SupportedFormat | null {
-  const ext = fileName.split('.').pop()?.toUpperCase();
-  if (ext === 'PDF' || ext === 'DOCX' || ext === 'XLSX' || ext === 'PPTX') {
-    return ext;
-  }
-  return null;
+export type CompressionPresetId = 'balanced' | 'high_quality' | 'max_compact';
+
+export interface CompressRequest {
+  file?: File;
+  job?: CompressionJob;
+  preset: CompressionPreset | CompressionPresetId;
+  imageDpi: number;
+  outputPath?: string;
 }
 
-export function estimateOutputSize(
-  originalSize: number,
-  format: SupportedFormat,
-  preset: CompressionPreset
-): number {
-  const presetFactor: Record<CompressionPreset, number> = {
-    sharp: 0.78,
-    balanced: 0.56,
-    max: 0.36,
-  };
+export interface CompressResult {
+  mode: 'browser-preview' | 'tauri-native';
+  originalBytes: number;
+  compressedBytes: number;
+  compressedSize: number;
+  savedRatio: number;
+  ratioPercent: number;
+  outputName: string;
+  outputPath?: string;
+  blob?: Blob;
+  note: string;
+}
 
-  const formatBias: Record<SupportedFormat, number> = {
-    PDF: 0.92,
-    PPTX: 0.88,
-    DOCX: 0.96,
-    XLSX: 1.02,
-  };
+export interface CompressorBackend {
+  readonly mode: 'browser-preview' | 'tauri-native';
+  compress(
+    request: CompressRequest,
+    onProgress?: (percent: number, stage: string) => void
+  ): Promise<CompressResult>;
+}
 
-  return Math.max(1024, Math.round(originalSize * presetFactor[preset] * formatBias[format]));
+interface TauriInternals {
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+function getTauriInvoke(): TauriInternals['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals })
+    .__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function' ? internals.invoke : null;
+}
+
+export function isTauriRuntime(): boolean {
+  return getTauriInvoke() !== null;
+}
+
+function presetFactor(preset: CompressionPreset | CompressionPresetId, dpi = 150): number {
+  const base =
+    preset === 'high_quality' || preset === 'sharp'
+      ? 0.82
+      : preset === 'max_compact'
+        ? 0.48
+        : 0.65;
+  const dpiScale = Math.min(1.12, Math.max(0.75, dpi / 150));
+  return Math.min(0.95, Math.max(0.25, base * dpiScale));
+}
+
+function buildOutputName(originalName: string, isPreview: boolean): string {
+  const dotIdx = originalName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? originalName.slice(0, dotIdx) : originalName;
+  const ext = dotIdx > 0 ? originalName.slice(dotIdx) : '';
+  return isPreview ? `${stem}.compressed-preview${ext}` : `${stem}.compressed${ext}`;
+}
+
+export class BrowserPreviewBackend implements CompressorBackend {
+  readonly mode = 'browser-preview' as const;
+
+  async compress(
+    request: CompressRequest,
+    onProgress?: (percent: number, stage: string) => void
+  ): Promise<CompressResult> {
+    const steps: Array<[number, string, number]> = [
+      [18, 'Membaca struktur file di browser...', 140],
+      [52, 'Menghitung estimasi kompresi media...', 200],
+      [86, 'Menyiapkan paket preview lokal...', 160],
+      [100, 'Selesai (mode preview)', 80],
+    ];
+
+    for (const [pct, stage, delay] of steps) {
+      onProgress?.(pct, stage);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+
+    const originalBytes = request.file?.size ?? request.job?.originalSize ?? 0;
+    const compressedBytes = estimateOutputSize(
+      originalBytes,
+      request.job?.format ?? 'PDF',
+      request.preset,
+      request.imageDpi
+    );
+    const savedRatio =
+      originalBytes > 0
+        ? Math.max(0, (originalBytes - compressedBytes) / originalBytes)
+        : 0;
+    const ratioPercent = Math.round(savedRatio * 100);
+
+    let blob: Blob | undefined;
+    if (request.file) {
+      const buffer = await request.file.arrayBuffer();
+      blob = new Blob([buffer], {
+        type: request.file.type || 'application/octet-stream',
+      });
+    }
+
+    const sourceName = request.file?.name ?? request.job?.name ?? 'document';
+
+    return {
+      mode: this.mode,
+      originalBytes,
+      compressedBytes,
+      compressedSize: compressedBytes,
+      savedRatio,
+      ratioPercent,
+      outputName: buildOutputName(sourceName, true),
+      blob,
+      note: 'Simulasi UI di browser: ukuran hasil adalah estimasi, bukan kompresi byte nyata.',
+    };
+  }
+}
+
+interface TauriCompressResponse {
+  output_path: string;
+  original_bytes: number;
+  compressed_bytes: number;
+}
+
+export class TauriInvokeBackend implements CompressorBackend {
+  readonly mode = 'tauri-native' as const;
+
+  async compress(
+    request: CompressRequest,
+    onProgress?: (percent: number, stage: string) => void
+  ): Promise<CompressResult> {
+    const invoke = getTauriInvoke();
+    if (!invoke) {
+      throw new Error('Tauri runtime tidak tersedia.');
+    }
+
+    const fileWithPath = request.file as (File & { path?: string }) | undefined;
+    const inputPath = fileWithPath?.path ?? request.job?.sourcePath;
+    if (!inputPath) {
+      throw new Error('Path file lokal tidak ditemukan. Gunakan dialog file Tauri.');
+    }
+
+    onProgress?.(25, 'Mengirim job ke engine Rust...');
+
+    const res = await invoke<TauriCompressResponse>('compress_document', {
+      inputPath,
+      outputPath: request.outputPath ?? null,
+      preset: request.preset,
+      imageDpi: request.imageDpi,
+    });
+
+    onProgress?.(100, 'Kompresi native selesai');
+
+    const savedRatio =
+      res.original_bytes > 0
+        ? Math.max(0, (res.original_bytes - res.compressed_bytes) / res.original_bytes)
+        : 0;
+    const ratioPercent = Math.round(savedRatio * 100);
+    const sourceName = request.file?.name ?? request.job?.name ?? 'document';
+
+    return {
+      mode: this.mode,
+      originalBytes: res.original_bytes,
+      compressedBytes: res.compressed_bytes,
+      compressedSize: res.compressed_bytes,
+      savedRatio,
+      ratioPercent,
+      outputName: buildOutputName(sourceName, false),
+      outputPath: res.output_path,
+      note: 'Diproses secara lokal oleh Rust backend.',
+    };
+  }
+}
+
+export function createCompressorBackend(): CompressorBackend {
+  return isTauriRuntime()
+    ? new TauriInvokeBackend()
+    : new BrowserPreviewBackend();
+}
+
+export function detectFormat(fileName: string): SupportedFormat {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.docx')) return 'DOCX';
+  if (lower.endsWith('.xlsx')) return 'XLSX';
+  if (lower.endsWith('.pptx')) return 'PPTX';
+  return 'PDF';
 }
 
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(2)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / Math.pow(1024, idx);
+  return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
 
-export function getPresetLabel(preset: CompressionPreset): string {
-  switch (preset) {
-    case 'sharp':
-      return 'Tajam (Prioritas Kualitas)';
-    case 'balanced':
-      return 'Seimbang (Rekomendasi)';
-    case 'max':
-      return 'Ukuran Terkecil';
+export function getPresetLabel(preset: CompressionPreset | CompressionPresetId): string {
+  if (preset === 'high_quality' || preset === 'sharp') return 'High Quality';
+  if (preset === 'max_compact') return 'Max Compact';
+  return 'Balanced';
+}
+
+export function estimateOutputSize(
+  originalBytes: number,
+  format: SupportedFormat,
+  preset: CompressionPreset | CompressionPresetId,
+  imageDpi = 150
+): number {
+  const formatBonus = format === 'XLSX' ? 0.92 : format === 'PPTX' ? 0.95 : 1;
+  const factor = presetFactor(preset, imageDpi) * formatBonus;
+  return Math.max(1, Math.round(originalBytes * factor));
+}
+
+const previewBlobCache = new Map<string, { blob: Blob; fileName: string }>();
+
+export function cachePreviewBlob(jobId: string, blob: Blob, fileName: string): void {
+  previewBlobCache.set(jobId, { blob, fileName });
+}
+
+export function downloadSimulatedFile(job: CompressionJob): string {
+  const cached = previewBlobCache.get(job.id);
+  const fileName = cached?.fileName ?? buildOutputName(job.name, true);
+
+  if (cached && typeof document !== 'undefined') {
+    const url = URL.createObjectURL(cached.blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+
+  return fileName;
 }
 
 export async function runLocalCompressionSimulation(
   job: CompressionJob,
-  onProgress: (progress: number) => void
-): Promise<{ compressedSize: number; ratioPercent: number }> {
-  const steps = [18, 42, 70, 91, 100];
-  for (const p of steps) {
-    await new Promise((r) => setTimeout(r, 170));
-    onProgress(p);
-  }
-
-  const variance = 0.94 + Math.random() * 0.12;
-  const compressedSize = Math.max(1024, Math.round(job.estimatedSize * variance));
-  const ratioPercent = Math.max(
-    1,
-    Math.round(((job.originalSize - compressedSize) / job.originalSize) * 100)
+  onProgress?: (progress: number, stage?: string) => void,
+  file?: File
+): Promise<CompressResult> {
+  const backend = createCompressorBackend();
+  const result = await backend.compress(
+    {
+      file,
+      job,
+      preset: job.preset,
+      imageDpi: job.imageDpi ?? 150,
+    },
+    (percent, stage) => onProgress?.(percent, stage)
   );
 
-  return { compressedSize, ratioPercent };
-}
+  if (result.blob) {
+    cachePreviewBlob(job.id, result.blob, result.outputName);
+  }
 
-/**
- * Mode browser (`npm run dev`): mengunduh file placeholder berlabel simulasi
- * agar alur save/export bisa dites sebelum engine Rust Tauri aktif di CI/CD.
- */
-export function downloadSimulatedFile(job: CompressionJob): string {
-  const dotIdx = job.name.lastIndexOf('.');
-  const base = dotIdx > 0 ? job.name.slice(0, dotIdx) : job.name;
-  const ext = dotIdx > 0 ? job.name.slice(dotIdx) : '';
-  const outputName = `${base}.compressed-preview${ext || '.txt'}`;
-
-  const content = [
-    'DOCSHRINK STUDIO - BROWSER PREVIEW EXPORT',
-    '----------------------------------------',
-    'Catatan: Engine kompresi Rust asli belum aktif di mode browser ini.',
-    `Nama file asal : ${job.name}`,
-    `Format         : ${job.format}`,
-    `Preset         : ${getPresetLabel(job.preset)}`,
-    `Ukuran asal    : ${formatBytes(job.originalSize)}`,
-    `Estimasi hasil : ${formatBytes(job.compressedSize ?? job.estimatedSize)}`,
-  ].join('\n');
-
-  const blob = new Blob([content], { type: 'application/octet-stream' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = outputName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-
-  return outputName;
+  return result;
 }

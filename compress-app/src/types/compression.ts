@@ -22,7 +22,8 @@ export interface CompressionJob {
   status: JobStatus;
   progress: number; // 0 - 100
   preset: CompressionPreset;
-  imageDpi: number;
+  sourcePath?: string;
+  imageDpi?: number;
   preserveVectors: boolean;
   notes: string;
 }

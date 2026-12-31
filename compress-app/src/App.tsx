@@ -14,6 +14,8 @@ import {
   runLocalCompressionSimulation,
 } from './services/compressorAdapter';
 
+const sourceFilesMap = new Map<string, File>();
+
 function nowTime(): string {
   return new Date().toLocaleTimeString('en-GB', { hour12: false });
 }
@@ -51,9 +53,12 @@ export default function App() {
         continue;
       }
 
-      const estimatedSize = estimateOutputSize(file.size, format, preset);
+      const id = `${file.name}-${Date.now()}-${Math.random()}`;
+      sourceFilesMap.set(id, file);
+
+      const estimatedSize = estimateOutputSize(file.size, format, preset, imageDpi);
       accepted.push({
-        id: `${file.name}-${Date.now()}-${Math.random()}`,
+        id,
         name: file.name,
         format,
         originalSize: file.size,
@@ -85,16 +90,22 @@ export default function App() {
     for (const job of snapshot) {
       if (job.status !== 'queued') continue;
 
+      const sourceFile: File | undefined = sourceFilesMap.get(job.id);
+
       setJobs((prev) =>
         prev.map((j) => (j.id === job.id ? { ...j, status: 'processing', progress: 5 } : j))
       );
 
       try {
-        const result = await runLocalCompressionSimulation(job, (progress) => {
-          setJobs((prev) =>
-            prev.map((j) => (j.id === job.id ? { ...j, progress } : j))
-          );
-        });
+        const result = await runLocalCompressionSimulation(
+          job,
+          (progress) => {
+            setJobs((prev) =>
+              prev.map((j) => (j.id === job.id ? { ...j, progress } : j))
+            );
+          },
+          sourceFile
+        );
 
         setJobs((prev) =>
           prev.map((j) =>
@@ -126,11 +137,17 @@ export default function App() {
   };
 
   const handleClearDone = () => {
-    setJobs((prev) => prev.filter((j) => j.status !== 'done'));
+    setJobs((prev) => {
+      for (const j of prev) {
+        if (j.status === 'done') sourceFilesMap.delete(j.id);
+      }
+      return prev.filter((j) => j.status !== 'done');
+    });
     appendLog('info', 'Item yang sudah selesai dibersihkan.');
   };
 
   const handleRemove = (id: string) => {
+    sourceFilesMap.delete(id);
     setJobs((prev) => prev.filter((j) => j.id !== id));
     if (selectedId === id) setSelectedId(null);
   };
