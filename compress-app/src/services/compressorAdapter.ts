@@ -1,6 +1,7 @@
 import type { CompressionJob, CompressionPreset, SupportedFormat } from '../types/compression';
 
 export type CompressionPresetId = 'balanced' | 'high_quality' | 'max_compact';
+export type RustPresetKey = 'quality' | 'balanced' | 'max';
 
 export interface CompressRequest {
   file?: File;
@@ -20,6 +21,8 @@ export interface CompressResult {
   outputName: string;
   outputPath?: string;
   blob?: Blob;
+  appliedPreset?: string;
+  fallbackUsed?: boolean;
   note: string;
 }
 
@@ -46,13 +49,32 @@ export function isTauriRuntime(): boolean {
   return getTauriInvoke() !== null;
 }
 
+export function toRustPreset(preset: CompressionPreset | CompressionPresetId): RustPresetKey {
+  const normalized = String(preset).trim().toLowerCase();
+  if (
+    normalized === 'high_quality' ||
+    normalized === 'sharp' ||
+    normalized === 'quality' ||
+    normalized === 'high' ||
+    normalized === 'tajam'
+  ) {
+    return 'quality';
+  }
+  if (
+    normalized === 'max_compact' ||
+    normalized === 'max' ||
+    normalized === 'maximum' ||
+    normalized === 'extreme' ||
+    normalized === 'paling kecil'
+  ) {
+    return 'max';
+  }
+  return 'balanced';
+}
+
 function presetFactor(preset: CompressionPreset | CompressionPresetId, dpi = 150): number {
-  const base =
-    preset === 'high_quality' || preset === 'sharp'
-      ? 0.82
-      : preset === 'max_compact'
-        ? 0.48
-        : 0.65;
+  const rustPreset = toRustPreset(preset);
+  const base = rustPreset === 'quality' ? 0.82 : rustPreset === 'max' ? 0.48 : 0.65;
   const dpiScale = Math.min(1.12, Math.max(0.75, dpi / 150));
   return Math.min(0.95, Math.max(0.25, base * dpiScale));
 }
@@ -115,6 +137,8 @@ export class BrowserPreviewBackend implements CompressorBackend {
       ratioPercent,
       outputName: buildOutputName(sourceName, true),
       blob,
+      appliedPreset: toRustPreset(request.preset),
+      fallbackUsed: true,
       note: 'Simulasi UI di browser: ukuran hasil adalah estimasi, bukan kompresi byte nyata.',
     };
   }
@@ -124,6 +148,9 @@ interface TauriCompressResponse {
   output_path: string;
   original_bytes: number;
   compressed_bytes: number;
+  applied_preset?: string;
+  fallback_used?: boolean;
+  note?: string;
 }
 
 export class TauriInvokeBackend implements CompressorBackend {
@@ -141,15 +168,16 @@ export class TauriInvokeBackend implements CompressorBackend {
     const fileWithPath = request.file as (File & { path?: string }) | undefined;
     const inputPath = request.job?.sourcePath ?? fileWithPath?.path;
     if (!inputPath) {
-      throw new Error('Path file lokal tidak ditemukan. Gunakan dialog file Tauri.');
+      throw new Error('Path file lokal tidak ditemukan. Gunakan drag & drop native atau dialog Tauri.');
     }
 
-    onProgress?.(25, 'Mengirim job ke engine Rust...');
+    const rustPreset = toRustPreset(request.preset);
+    onProgress?.(25, `Mengirim job ke engine Rust (${rustPreset})...`);
 
     const res = await invoke<TauriCompressResponse>('compress_document', {
       inputPath,
       outputPath: request.outputPath ?? null,
-      preset: request.preset,
+      preset: rustPreset,
       imageDpi: request.imageDpi,
     });
 
@@ -171,7 +199,9 @@ export class TauriInvokeBackend implements CompressorBackend {
       ratioPercent,
       outputName: buildOutputName(sourceName, false),
       outputPath: res.output_path,
-      note: 'Diproses secara lokal oleh Rust backend.',
+      appliedPreset: res.applied_preset ?? rustPreset,
+      fallbackUsed: Boolean(res.fallback_used),
+      note: res.note ?? 'Diproses secara lokal oleh Rust backend.',
     };
   }
 }
@@ -199,9 +229,10 @@ export function formatBytes(bytes: number): string {
 }
 
 export function getPresetLabel(preset: CompressionPreset | CompressionPresetId): string {
-  if (preset === 'high_quality' || preset === 'sharp') return 'High Quality';
-  if (preset === 'max_compact') return 'Max Compact';
-  return 'Balanced';
+  const rustPreset = toRustPreset(preset);
+  if (rustPreset === 'quality') return 'Tajam';
+  if (rustPreset === 'max') return 'Paling Kecil';
+  return 'Seimbang';
 }
 
 export function estimateOutputSize(

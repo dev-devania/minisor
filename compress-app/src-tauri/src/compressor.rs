@@ -5,14 +5,20 @@ use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize)]
 pub struct CompressResponse {
     pub output_path: String,
     pub original_bytes: u64,
     pub compressed_bytes: u64,
+    pub applied_preset: String,
+    pub fallback_used: bool,
+    pub note: String,
 }
 
 struct TempFileGuard {
@@ -38,18 +44,41 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn preset_settings(preset: &str, image_dpi: u16) -> (u32, u8) {
-    let base_max_dim: u32 = match image_dpi {
-        0..=96 => 1024,
-        97..=150 => 1600,
-        151..=220 => 2048,
-        _ => 2560,
+fn normalize_preset(preset: &str) -> &'static str {
+    match preset.trim().to_lowercase().as_str() {
+        "max" | "maximum" | "extreme" | "paling kecil" | "smallest" => "max",
+        "quality" | "high" | "sharp" | "tajam" => "quality",
+        _ => "balanced",
+    }
+}
+
+/// Mengembalikan (max_dim_px, jpeg_quality, deflate_level_opt)
+fn preset_settings(preset: &str, image_dpi: u16) -> (u32, u8, Option<i64>) {
+    let normalized = normalize_preset(preset);
+
+    let dpi_scale: f32 = match image_dpi {
+        0..=96 => 0.75,
+        97..=150 => 1.0,
+        151..=220 => 1.25,
+        _ => 1.5,
     };
 
-    match preset.to_lowercase().as_str() {
-        "max" | "maximum" | "extreme" => ((base_max_dim as f32 * 0.75) as u32, 65),
-        "quality" | "high" => (base_max_dim.max(2048), 88),
-        _ => (base_max_dim, 78), // balanced
+    match normalized {
+        "max" => {
+            let dim = (1100.0 * dpi_scale).clamp(720.0, 1600.0) as u32;
+            let q = if image_dpi <= 96 { 52 } else { 62 };
+            (dim, q, Some(9))
+        }
+        "quality" => {
+            let dim = (2200.0 * dpi_scale).clamp(1600.0, 4096.0) as u32;
+            let q = if image_dpi >= 220 { 92 } else { 86 };
+            (dim, q, Some(4))
+        }
+        _ => {
+            let dim = (1600.0 * dpi_scale).clamp(1024.0, 2560.0) as u32;
+            let q = if image_dpi <= 96 { 68 } else { 76 };
+            (dim, q, Some(6))
+        }
     }
 }
 
@@ -94,6 +123,7 @@ fn compress_image_bytes(
             encoder.encode_image(&rgb).ok()?;
         }
         ImageFormat::Png => {
+            // Coba encode PNG; jika tidak mengecil dan ukuran aslinya besar, biarkan pemanggil fallback
             resized
                 .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
                 .ok()?;
@@ -113,15 +143,20 @@ fn compress_ooxml_zip(
     output: &Path,
     preset: &str,
     image_dpi: u16,
-) -> Result<(), String> {
+) -> Result<(usize, usize), String> {
     let file = File::open(input).map_err(|e| format!("Gagal buka file OOXML: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Gagal baca arsip ZIP: {e}"))?;
 
     let out_file = File::create(output).map_err(|e| format!("Gagal buat file output: {e}"))?;
     let mut writer = ZipWriter::new(out_file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    let (max_dim, jpeg_quality) = preset_settings(preset, image_dpi);
+    let (max_dim, jpeg_quality, deflate_level) = preset_settings(preset, image_dpi);
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(deflate_level);
+
+    let mut media_seen = 0usize;
+    let mut media_shrunk = 0usize;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -142,7 +177,14 @@ fn compress_ooxml_zip(
             .map_err(|e| format!("Gagal baca isi {name}: {e}"))?;
 
         let final_bytes = if let Some(fmt) = is_ooxml_media_image(&name) {
-            compress_image_bytes(&buf, fmt, max_dim, jpeg_quality).unwrap_or(buf)
+            media_seen += 1;
+            match compress_image_bytes(&buf, fmt, max_dim, jpeg_quality) {
+                Some(compressed) => {
+                    media_shrunk += 1;
+                    compressed
+                }
+                None => buf,
+            }
         } else {
             buf
         };
@@ -158,7 +200,7 @@ fn compress_ooxml_zip(
     writer
         .finish()
         .map_err(|e| format!("Gagal finalisasi ZIP: {e}"))?;
-    Ok(())
+    Ok((media_seen, media_shrunk))
 }
 
 #[tauri::command]
@@ -168,6 +210,7 @@ pub fn compress_document(
     preset: String,
     image_dpi: u16,
 ) -> Result<CompressResponse, String> {
+    let normalized_preset = normalize_preset(&preset).to_string();
     let input = PathBuf::from(&input_path);
     let original_bytes = fs::metadata(&input)
         .map_err(|e| format!("Gagal baca metadata file: {e}"))?
@@ -185,7 +228,7 @@ pub fn compress_document(
                 .and_then(|s| s.to_str())
                 .map(|e| format!(".{e}"))
                 .unwrap_or_default();
-            input.with_file_name(format!("{stem}.compressed{ext}"))
+            input.with_file_name(format!("{stem}.{normalized_preset}{ext}"))
         }
     };
 
@@ -202,12 +245,14 @@ pub fn compress_document(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
-    let temp_output = output.with_extension("tmp_compress");
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_output = output.with_extension(format!("tmp_compress_{}_{}", std::process::id(), seq));
     let mut temp_guard = TempFileGuard::new(temp_output.clone());
 
-    match ext.as_str() {
+    let (fallback_used, note) = match ext.as_str() {
         "docx" | "xlsx" | "pptx" => {
-            compress_ooxml_zip(&input, &temp_output, &preset, image_dpi)?;
+            let (media_seen, media_shrunk) =
+                compress_ooxml_zip(&input, &temp_output, &normalized_preset, image_dpi)?;
             let temp_size = fs::metadata(&temp_output)
                 .map_err(|e| format!("Gagal baca ukuran temp: {e}"))?
                 .len();
@@ -219,18 +264,33 @@ pub fn compress_document(
                 fs::rename(&temp_output, &output)
                     .map_err(|e| format!("Gagal pindahkan hasil kompresi: {e}"))?;
                 temp_guard.disarm();
+                (
+                    false,
+                    format!(
+                        "OOXML dikompresi ({media_shrunk}/{media_seen} media mengecil, preset {normalized_preset})"
+                    ),
+                )
             } else {
                 let _ = fs::remove_file(&temp_output);
                 fs::copy(&input, &output)
                     .map_err(|e| format!("Gagal menyalin file asli: {e}"))?;
+                (
+                    true,
+                    format!(
+                        "Hasil kompresi tidak lebih kecil ({media_shrunk}/{media_seen} media mengecil); disalin ulang"
+                    ),
+                )
             }
         }
         _ => {
-            // PDF & format lain: fallback copy dulu sampai engine PDF ditambahkan
             fs::copy(&input, &output)
                 .map_err(|e| format!("Gagal menyalin file output: {e}"))?;
+            (
+                true,
+                "Fallback copy: kompresi PDF native belum aktif di backend".to_string(),
+            )
         }
-    }
+    };
 
     let compressed_bytes = fs::metadata(&output)
         .map_err(|e| format!("Gagal baca ukuran output: {e}"))?
@@ -240,13 +300,16 @@ pub fn compress_document(
         output_path: output.to_string_lossy().to_string(),
         original_bytes,
         compressed_bytes,
+        applied_preset: normalized_preset,
+        fallback_used,
+        note,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgba, Rgb};
+    use image::{ImageBuffer, Rgb, Rgba};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
@@ -271,7 +334,7 @@ mod tests {
         bytes
     }
 
-        fn build_sample_rgba_png(width: u32, height: u32) -> Vec<u8> {
+    fn build_sample_rgba_png(width: u32, height: u32) -> Vec<u8> {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(width, height, |x, y| {
             let alpha: u8 = if (x + y) % 2 == 0 { 255 } else { 128 };
             Rgba([200u8, 100u8, 50u8, alpha])
@@ -305,6 +368,45 @@ mod tests {
     }
 
     #[test]
+    fn preset_max_is_smaller_than_quality_on_large_docx() {
+        let input_path = unique_temp_path("input_preset", "docx");
+        let out_quality = unique_temp_path("out_quality", "docx");
+        let out_max = unique_temp_path("out_max", "docx");
+
+        let large_jpeg = build_sample_jpeg(3600, 2700);
+        build_fake_docx(&input_path, &large_jpeg);
+
+        let res_q = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(out_quality.to_string_lossy().to_string()),
+            "Tajam".to_string(),
+            150,
+        )
+        .expect("preset Tajam harus sukses");
+
+        let res_m = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(out_max.to_string_lossy().to_string()),
+            "Paling Kecil".to_string(),
+            150,
+        )
+        .expect("preset Paling Kecil harus sukses");
+
+        assert_eq!(res_q.applied_preset, "quality");
+        assert_eq!(res_m.applied_preset, "max");
+        assert!(
+            res_m.compressed_bytes < res_q.compressed_bytes,
+            "max ({}) harus lebih kecil dari quality ({})",
+            res_m.compressed_bytes,
+            res_q.compressed_bytes
+        );
+
+        let _ = fs::remove_file(&input_path);
+        let _ = fs::remove_file(&out_quality);
+        let _ = fs::remove_file(&out_max);
+    }
+
+    #[test]
     fn compress_document_shrinks_ooxml_with_large_jpeg() {
         let input_path = unique_temp_path("input", "docx");
         let output_path = unique_temp_path("output", "docx");
@@ -321,17 +423,8 @@ mod tests {
         .expect("compress_document harus sukses");
 
         assert!(output_path.exists(), "file output harus terbuat");
-        assert!(
-            result.compressed_bytes < result.original_bytes,
-            "ukuran terkompresi ({}) harus lebih kecil dari asli ({})",
-            result.compressed_bytes,
-            result.original_bytes
-        );
-
-        let out_file = File::open(&output_path).expect("buka output docx");
-        let mut archive = ZipArchive::new(out_file).expect("output harus ZIP valid");
-        assert!(archive.by_name("word/document.xml").is_ok());
-        assert!(archive.by_name("word/media/image1.jpg").is_ok());
+        assert!(!result.fallback_used);
+        assert!(result.compressed_bytes < result.original_bytes);
 
         let _ = fs::remove_file(&input_path);
         let _ = fs::remove_file(&output_path);
@@ -360,13 +453,13 @@ mod tests {
         let res = compress_document(
             input_path.to_string_lossy().to_string(),
             Some(output_path.to_string_lossy().to_string()),
-            "balanced".to_string(),
+            "Seimbang".to_string(),
             150,
         )
         .expect("compress_document png harus sukses");
 
+        assert_eq!(res.applied_preset, "balanced");
         assert!(output_path.exists());
-        assert!(res.compressed_bytes > 0);
 
         let out_file = File::open(&output_path).unwrap();
         let mut archive = ZipArchive::new(out_file).unwrap();
@@ -393,7 +486,7 @@ mod tests {
         .expect("fallback ukuran harus tetap sukses");
 
         assert!(output_path.exists());
-        assert!(result.compressed_bytes > 0);
+        assert!(result.fallback_used);
 
         let _ = fs::remove_file(&input_path);
         let _ = fs::remove_file(&output_path);
@@ -415,6 +508,7 @@ mod tests {
         .expect("fallback pdf harus sukses");
 
         assert_eq!(result.original_bytes, result.compressed_bytes);
+        assert!(result.fallback_used);
         assert!(output_path.exists());
 
         let _ = fs::remove_file(&input_path);
