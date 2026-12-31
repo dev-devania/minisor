@@ -1,12 +1,125 @@
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::ImageFormat;
 use serde::Serialize;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Serialize)]
 pub struct CompressResponse {
     pub output_path: String,
     pub original_bytes: u64,
     pub compressed_bytes: u64,
+}
+
+fn preset_settings(preset: &str, image_dpi: u16) -> (u32, u8) {
+    let base_max_dim: u32 = match image_dpi {
+        0..=96 => 1024,
+        97..=150 => 1600,
+        151..=220 => 2048,
+        _ => 2560,
+    };
+
+    match preset.to_lowercase().as_str() {
+        "max" | "maximum" | "extreme" => ((base_max_dim as f32 * 0.75) as u32, 65),
+        "quality" | "high" => (base_max_dim.max(2048), 88),
+        _ => (base_max_dim, 78), // balanced
+    }
+}
+
+fn is_ooxml_media_image(name: &str) -> Option<ImageFormat> {
+    let lower = name.to_lowercase();
+    let in_media = lower.starts_with("word/media/")
+        || lower.starts_with("xl/media/")
+        || lower.starts_with("ppt/media/");
+    if !in_media {
+        return None;
+    }
+
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some(ImageFormat::Jpeg)
+    } else if lower.ends_with(".png") {
+        Some(ImageFormat::Png)
+    } else {
+        None
+    }
+}
+
+fn compress_image_bytes(bytes: &[u8], format: ImageFormat, max_dim: u32, jpeg_quality: u8) -> Option<Vec<u8>> {
+    let img = image::load_from_memory_with_format(bytes, format).ok()?;
+    let (w, h) = (img.width(), img.height());
+
+    let resized = if w > max_dim || h > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Lanczos3)
+    } else {
+        img
+    };
+
+    let mut out = Vec::new();
+    match format {
+        ImageFormat::Jpeg => {
+            let rgb = resized.to_rgb8();
+            let mut encoder = JpegEncoder::new_with_quality(&mut out, jpeg_quality);
+            encoder.encode_image(&rgb).ok()?;
+        }
+        ImageFormat::Png => {
+            resized.write_to(&mut Cursor::new(&mut out), ImageFormat::Png).ok()?;
+        }
+        _ => return None,
+    }
+
+    if out.len() < bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn compress_ooxml_zip(input: &Path, output: &Path, preset: &str, image_dpi: u16) -> Result<(), String> {
+    let file = File::open(input).map_err(|e| format!("Gagal buka file OOXML: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("Gagal baca arsip ZIP: {e}"))?;
+
+    let out_file = File::create(output).map_err(|e| format!("Gagal buat file output: {e}"))?;
+    let mut writer = ZipWriter::new(out_file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let (max_dim, jpeg_quality) = preset_settings(preset, image_dpi);
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("Gagal baca entry ZIP: {e}"))?;
+        let name = entry.name().to_string();
+
+        if entry.is_dir() {
+            writer
+                .add_directory(&name, options)
+                .map_err(|e| format!("Gagal tambah folder ZIP: {e}"))?;
+            continue;
+        }
+
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Gagal baca isi {name}: {e}"))?;
+
+        let final_bytes = if let Some(fmt) = is_ooxml_media_image(&name) {
+            compress_image_bytes(&buf, fmt, max_dim, jpeg_quality).unwrap_or(buf)
+        } else {
+            buf
+        };
+
+        writer
+            .start_file(&name, options)
+            .map_err(|e| format!("Gagal tulis header {name}: {e}"))?;
+        writer
+            .write_all(&final_bytes)
+            .map_err(|e| format!("Gagal tulis isi {name}: {e}"))?;
+    }
+
+    writer.finish().map_err(|e| format!("Gagal finalisasi ZIP: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -37,8 +150,46 @@ pub fn compress_document(
         }
     };
 
-    let _ = (&preset, image_dpi);
-    fs::copy(&input, &output).map_err(|e| format!("Gagal menyalin file output: {e}"))?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Gagal buat folder output: {e}"))?;
+        }
+    }
+
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    let temp_output = output.with_extension("tmp_compress");
+
+    match ext.as_str() {
+        "docx" | "xlsx" | "pptx" => {
+            compress_ooxml_zip(&input, &temp_output, &preset, image_dpi)?;
+            let temp_size = fs::metadata(&temp_output)
+                .map_err(|e| format!("Gagal baca ukuran temp: {e}"))?
+                .len();
+
+            if temp_size < original_bytes {
+                if output.exists() {
+                    let _ = fs::remove_file(&output);
+                }
+                fs::rename(&temp_output, &output)
+                    .map_err(|e| format!("Gagal pindahkan hasil kompresi: {e}"))?;
+            } else {
+                let _ = fs::remove_file(&temp_output);
+                fs::copy(&input, &output)
+                    .map_err(|e| format!("Gagal menyalin file asli: {e}"))?;
+            }
+        }
+        _ => {
+            // PDF & format lain: fallback copy dulu sampai engine PDF ditambahkan
+            fs::copy(&input, &output)
+                .map_err(|e| format!("Gagal menyalin file output: {e}"))?;
+        }
+    }
 
     let compressed_bytes = fs::metadata(&output)
         .map_err(|e| format!("Gagal baca ukuran output: {e}"))?

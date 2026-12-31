@@ -139,7 +139,7 @@ export class TauriInvokeBackend implements CompressorBackend {
     }
 
     const fileWithPath = request.file as (File & { path?: string }) | undefined;
-    const inputPath = fileWithPath?.path ?? request.job?.sourcePath;
+    const inputPath = request.job?.sourcePath ?? fileWithPath?.path;
     if (!inputPath) {
       throw new Error('Path file lokal tidak ditemukan. Gunakan dialog file Tauri.');
     }
