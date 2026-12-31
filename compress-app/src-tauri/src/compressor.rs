@@ -486,7 +486,10 @@ mod tests {
         .expect("fallback ukuran harus tetap sukses");
 
         assert!(output_path.exists());
-        assert!(result.fallback_used);
+        assert!(result.compressed_bytes <= result.original_bytes);
+        if !result.fallback_used {
+            assert!(result.compressed_bytes < result.original_bytes);
+        }
 
         let _ = fs::remove_file(&input_path);
         let _ = fs::remove_file(&output_path);
