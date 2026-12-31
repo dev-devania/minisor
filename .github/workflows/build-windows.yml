@@ -32,16 +32,19 @@ jobs:
           workspaces: compress-app/src-tauri
 
       - name: Install frontend dependencies
+        working-directory: compress-app
         run: npm ci
 
       - name: Run Rust unit tests
-        working-directory: src-tauri
+        working-directory: compress-app/src-tauri
         run: cargo test --lib
 
       - name: Typecheck frontend
+        working-directory: compress-app
         run: npx tsc --noEmit
 
       - name: Build Tauri app
+        working-directory: compress-app
         run: npm run tauri build
 
       - name: Upload installer artifacts
