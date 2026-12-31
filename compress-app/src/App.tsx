@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { TopBar } from './components/TopBar';
 import { DropZone } from './components/DropZone';
 import { PresetBar } from './components/PresetBar';
