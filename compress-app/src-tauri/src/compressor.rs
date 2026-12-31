@@ -201,3 +201,109 @@ pub fn compress_document(
         compressed_bytes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("compress_app_{label}_{nanos}.{ext}"))
+    }
+
+    fn build_sample_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = ImageBuffer::from_fn(width, height, |x, y| {
+            let r = ((x * 255) / width.max(1)) as u8;
+            let g = ((y * 255) / height.max(1)) as u8;
+            let b = (((x + y) * 255) / (width + height).max(1)) as u8;
+            Rgb([r, g, b])
+        });
+
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 98);
+        encoder.encode_image(&img).expect("encode jpeg dummy");
+        bytes
+    }
+
+    fn build_fake_docx(path: &Path, image_bytes: &[u8]) {
+        let file = File::create(path).expect("buat dummy docx");
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        writer.start_file("[Content_Types].xml", options).unwrap();
+        writer
+            .write_all(b"<Types></Types>")
+            .expect("tulis content types");
+
+        writer.start_file("word/document.xml", options).unwrap();
+        writer
+            .write_all(b"<w:document><w:body/></w:document>")
+            .expect("tulis document xml");
+
+        writer.start_file("word/media/image1.jpg", options).unwrap();
+        writer.write_all(image_bytes).expect("tulis media jpeg");
+
+        writer.finish().expect("finalisasi dummy docx");
+    }
+
+    #[test]
+    fn compress_document_shrinks_ooxml_with_large_jpeg() {
+        let input_path = unique_temp_path("input", "docx");
+        let output_path = unique_temp_path("output", "docx");
+
+        let large_jpeg = build_sample_jpeg(3200, 2400);
+        build_fake_docx(&input_path, &large_jpeg);
+
+        let result = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(output_path.to_string_lossy().to_string()),
+            "balanced".to_string(),
+            150,
+        )
+        .expect("compress_document harus sukses");
+
+        assert!(output_path.exists(), "file output harus terbuat");
+        assert!(
+            result.compressed_bytes < result.original_bytes,
+            "ukuran terkompresi ({}) harus lebih kecil dari asli ({})",
+            result.compressed_bytes,
+            result.original_bytes
+        );
+
+        // Pastikan hasil ZIP masih valid dan entry utamanya tetap ada
+        let out_file = File::open(&output_path).expect("buka output docx");
+        let mut archive = ZipArchive::new(out_file).expect("output harus ZIP valid");
+        assert!(archive.by_name("word/document.xml").is_ok());
+        assert!(archive.by_name("word/media/image1.jpg").is_ok());
+
+        let _ = fs::remove_file(&input_path);
+        let _ = fs::remove_file(&output_path);
+    }
+
+    #[test]
+    fn compress_document_falls_back_for_pdf() {
+        let input_path = unique_temp_path("input", "pdf");
+        let output_path = unique_temp_path("output", "pdf");
+
+        fs::write(&input_path, b"%PDF-1.4 dummy content").expect("tulis dummy pdf");
+
+        let result = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(output_path.to_string_lossy().to_string()),
+            "balanced".to_string(),
+            150,
+        )
+        .expect("fallback pdf harus sukses");
+
+        assert_eq!(result.original_bytes, result.compressed_bytes);
+        assert!(output_path.exists());
+
+        let _ = fs::remove_file(&input_path);
+        let _ = fs::remove_file(&output_path);
+    }
+}
