@@ -271,10 +271,10 @@ mod tests {
         bytes
     }
 
-    fn build_sample_rgba_png(width: u32, height: u32) -> Vec<u8> {
-        let img = ImageBuffer::from_fn(width, height, |x, y| {
-            let alpha = if (x + y) % 2 == 0 { 255 } else { 128 };
-            Rgba([200, 100, 50, alpha])
+        fn build_sample_rgba_png(width: u32, height: u32) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(width, height, |x, y| {
+            let alpha: u8 = if (x + y) % 2 == 0 { 255 } else { 128 };
+            Rgba([200u8, 100u8, 50u8, alpha])
         });
 
         let mut bytes = Vec::new();
