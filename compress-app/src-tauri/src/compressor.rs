@@ -15,6 +15,29 @@ pub struct CompressResponse {
     pub compressed_bytes: u64,
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, keep: false }
+    }
+
+    fn disarm(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn preset_settings(preset: &str, image_dpi: u16) -> (u32, u8) {
     let base_max_dim: u32 = match image_dpi {
         0..=96 => 1024,
@@ -48,7 +71,12 @@ fn is_ooxml_media_image(name: &str) -> Option<ImageFormat> {
     }
 }
 
-fn compress_image_bytes(bytes: &[u8], format: ImageFormat, max_dim: u32, jpeg_quality: u8) -> Option<Vec<u8>> {
+fn compress_image_bytes(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_dim: u32,
+    jpeg_quality: u8,
+) -> Option<Vec<u8>> {
     let img = image::load_from_memory_with_format(bytes, format).ok()?;
     let (w, h) = (img.width(), img.height());
 
@@ -66,7 +94,9 @@ fn compress_image_bytes(bytes: &[u8], format: ImageFormat, max_dim: u32, jpeg_qu
             encoder.encode_image(&rgb).ok()?;
         }
         ImageFormat::Png => {
-            resized.write_to(&mut Cursor::new(&mut out), ImageFormat::Png).ok()?;
+            resized
+                .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                .ok()?;
         }
         _ => return None,
     }
@@ -78,7 +108,12 @@ fn compress_image_bytes(bytes: &[u8], format: ImageFormat, max_dim: u32, jpeg_qu
     }
 }
 
-fn compress_ooxml_zip(input: &Path, output: &Path, preset: &str, image_dpi: u16) -> Result<(), String> {
+fn compress_ooxml_zip(
+    input: &Path,
+    output: &Path,
+    preset: &str,
+    image_dpi: u16,
+) -> Result<(), String> {
     let file = File::open(input).map_err(|e| format!("Gagal buka file OOXML: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Gagal baca arsip ZIP: {e}"))?;
 
@@ -89,7 +124,9 @@ fn compress_ooxml_zip(input: &Path, output: &Path, preset: &str, image_dpi: u16)
     let (max_dim, jpeg_quality) = preset_settings(preset, image_dpi);
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| format!("Gagal baca entry ZIP: {e}"))?;
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Gagal baca entry ZIP: {e}"))?;
         let name = entry.name().to_string();
 
         if entry.is_dir() {
@@ -118,7 +155,9 @@ fn compress_ooxml_zip(input: &Path, output: &Path, preset: &str, image_dpi: u16)
             .map_err(|e| format!("Gagal tulis isi {name}: {e}"))?;
     }
 
-    writer.finish().map_err(|e| format!("Gagal finalisasi ZIP: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("Gagal finalisasi ZIP: {e}"))?;
     Ok(())
 }
 
@@ -164,6 +203,7 @@ pub fn compress_document(
         .unwrap_or_default();
 
     let temp_output = output.with_extension("tmp_compress");
+    let mut temp_guard = TempFileGuard::new(temp_output.clone());
 
     match ext.as_str() {
         "docx" | "xlsx" | "pptx" => {
@@ -178,6 +218,7 @@ pub fn compress_document(
                 }
                 fs::rename(&temp_output, &output)
                     .map_err(|e| format!("Gagal pindahkan hasil kompresi: {e}"))?;
+                temp_guard.disarm();
             } else {
                 let _ = fs::remove_file(&temp_output);
                 fs::copy(&input, &output)
@@ -205,7 +246,7 @@ pub fn compress_document(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ImageBuffer, Rgb};
+    use image::{ImageBuffer, Rgba, Rgb};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_path(label: &str, ext: &str) -> PathBuf {
@@ -227,6 +268,18 @@ mod tests {
         let mut bytes = Vec::new();
         let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 98);
         encoder.encode_image(&img).expect("encode jpeg dummy");
+        bytes
+    }
+
+    fn build_sample_rgba_png(width: u32, height: u32) -> Vec<u8> {
+        let img = ImageBuffer::from_fn(width, height, |x, y| {
+            let alpha = if (x + y) % 2 == 0 { 255 } else { 128 };
+            Rgba([200, 100, 50, alpha])
+        });
+
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .expect("encode png rgba dummy");
         bytes
     }
 
@@ -275,11 +328,72 @@ mod tests {
             result.original_bytes
         );
 
-        // Pastikan hasil ZIP masih valid dan entry utamanya tetap ada
         let out_file = File::open(&output_path).expect("buka output docx");
         let mut archive = ZipArchive::new(out_file).expect("output harus ZIP valid");
         assert!(archive.by_name("word/document.xml").is_ok());
         assert!(archive.by_name("word/media/image1.jpg").is_ok());
+
+        let _ = fs::remove_file(&input_path);
+        let _ = fs::remove_file(&output_path);
+    }
+
+    #[test]
+    fn compress_document_preserves_transparent_png_entry() {
+        let input_path = unique_temp_path("input_rgba", "docx");
+        let output_path = unique_temp_path("output_rgba", "docx");
+
+        let png_bytes = build_sample_rgba_png(800, 600);
+        let file = File::create(&input_path).expect("buat dummy docx rgba");
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        writer.start_file("[Content_Types].xml", options).unwrap();
+        writer.write_all(b"<Types></Types>").unwrap();
+        writer.start_file("word/document.xml", options).unwrap();
+        writer
+            .write_all(b"<w:document><w:body/></w:document>")
+            .unwrap();
+        writer.start_file("word/media/image1.png", options).unwrap();
+        writer.write_all(&png_bytes).unwrap();
+        writer.finish().unwrap();
+
+        let res = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(output_path.to_string_lossy().to_string()),
+            "balanced".to_string(),
+            150,
+        )
+        .expect("compress_document png harus sukses");
+
+        assert!(output_path.exists());
+        assert!(res.compressed_bytes > 0);
+
+        let out_file = File::open(&output_path).unwrap();
+        let mut archive = ZipArchive::new(out_file).unwrap();
+        assert!(archive.by_name("word/media/image1.png").is_ok());
+
+        let _ = fs::remove_file(&input_path);
+        let _ = fs::remove_file(&output_path);
+    }
+
+    #[test]
+    fn compress_document_handles_already_small_ooxml_safely() {
+        let input_path = unique_temp_path("input_tiny", "docx");
+        let output_path = unique_temp_path("output_tiny", "docx");
+
+        let tiny_jpeg = build_sample_jpeg(32, 32);
+        build_fake_docx(&input_path, &tiny_jpeg);
+
+        let result = compress_document(
+            input_path.to_string_lossy().to_string(),
+            Some(output_path.to_string_lossy().to_string()),
+            "balanced".to_string(),
+            150,
+        )
+        .expect("fallback ukuran harus tetap sukses");
+
+        assert!(output_path.exists());
+        assert!(result.compressed_bytes > 0);
 
         let _ = fs::remove_file(&input_path);
         let _ = fs::remove_file(&output_path);
